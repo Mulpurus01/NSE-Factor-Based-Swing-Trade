@@ -3,6 +3,7 @@ import os
 import time
 import warnings
 import requests
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import numpy as np
 import pandas as pd
 import yfinance as yf
@@ -22,8 +23,9 @@ TIME_STOP_DAYS = 15             # Exit stagnant trades after 15 trading sessions
 TIME_STOP_MIN_ATR = 1.5         # Minimum required gain (in Entry ATRs) by day 15
 PROFIT_BOOK_R_MULT = 2.5        # Book 50% profit at +2.5R (where 1R = 2 * Entry_ATR)
 
-HOLDINGS_FILE = "my_holdings.csv"
-CACHE_FILE = "nse_overlap_cache.csv"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+HOLDINGS_FILE = os.path.join(BASE_DIR, "my_holdings.csv")
+CACHE_FILE = os.path.join(BASE_DIR, "nse_overlap_cache.csv")
 
 ALPHA_30_CSV_URL = "https://www.niftyindices.com/IndexConstituent/ind_nifty200alpha30list.csv"
 MULTICAP_MQ50_CSV_URL = "https://www.niftyindices.com/IndexConstituent/ind_nifty500MulticapMomentumQuality50list.csv"
@@ -62,6 +64,48 @@ def save_holdings(df: pd.DataFrame):
 # ==============================================================================
 # 3. LIVE NSE CONSTITUENTS & WEIGHTAGE FETCHER
 # ==============================================================================
+def get_market_cap(symbol: str) -> float:
+    try:
+        market_cap = getattr(yf.Ticker(f"{symbol}.NS").fast_info, "market_cap", 0)
+        return float(market_cap or 0)
+    except Exception:
+        return 0.0
+
+
+def download_history(symbol: str) -> pd.DataFrame:
+    try:
+        df = yf.download(
+            f"{symbol}.NS",
+            period="1y",
+            interval="1d",
+            progress=False,
+            auto_adjust=False,
+            threads=False,
+        )
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+        return df
+    except Exception:
+        return pd.DataFrame()
+
+
+def download_many(symbols: list[str]) -> dict[str, pd.DataFrame]:
+    unique_symbols = list(dict.fromkeys(symbols))
+    results = {}
+    if not unique_symbols:
+        return results
+
+    with ThreadPoolExecutor(max_workers=min(6, len(unique_symbols))) as executor:
+        future_to_symbol = {
+            executor.submit(download_history, symbol): symbol
+            for symbol in unique_symbols
+        }
+        for future in as_completed(future_to_symbol):
+            symbol = future_to_symbol[future]
+            results[symbol] = future.result()
+    return results
+
+
 def get_live_overlapping_universe() -> pd.DataFrame:
     try:
         session = requests.Session()
@@ -89,12 +133,11 @@ def get_live_overlapping_universe() -> pd.DataFrame:
             how="inner",
         ).drop_duplicates(subset=["Symbol"]).reset_index(drop=True)
 
-        mcaps = []
-        for sym in overlap["Symbol"]:
-            try:
-                mcaps.append(float(getattr(yf.Ticker(f"{sym}.NS").fast_info, "market_cap", 0) or 0))
-            except Exception:
-                mcaps.append(0.0)
+        if overlap.empty:
+            mcaps = []
+        else:
+            with ThreadPoolExecutor(max_workers=min(6, len(overlap))) as executor:
+                mcaps = list(executor.map(get_market_cap, overlap["Symbol"].tolist()))
         tot = sum(mcaps)
         overlap["Weight_Score"] = [round(min((c / tot) * 100.0, 8.0), 2) if tot > 0 else 1.0 for c in mcaps]
         overlap = overlap.sort_values("Weight_Score", ascending=False).reset_index(drop=True)
@@ -132,9 +175,26 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 def get_3tier_regime_and_benchmark() -> dict:
-    idx = yf.download("^CNX200", period="6mo", interval="1d", progress=False)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        idx_future = executor.submit(
+            yf.download, "^CNX200", period="6mo", interval="1d",
+            progress=False, auto_adjust=False, threads=False,
+        )
+        n50_future = executor.submit(
+            yf.download, "^NSEI", period="3mo", interval="1d",
+            progress=False, auto_adjust=False, threads=False,
+        )
+        idx = idx_future.result()
+        n50 = n50_future.result()
+
     if isinstance(idx.columns, pd.MultiIndex):
         idx.columns = idx.columns.get_level_values(0)
+    if isinstance(n50.columns, pd.MultiIndex):
+        n50.columns = n50.columns.get_level_values(0)
+
+    if idx.empty:
+        raise RuntimeError("Could not download CNX200 benchmark data")
+
     idx["SMA_20"] = idx["Close"].rolling(20).mean()
     idx["SMA_50"] = idx["Close"].rolling(50).mean()
 
@@ -142,9 +202,6 @@ def get_3tier_regime_and_benchmark() -> dict:
     s20 = float(idx["SMA_20"].iloc[-1])
     s50 = float(idx["SMA_50"].iloc[-1])
 
-    n50 = yf.download("^NSEI", period="3mo", interval="1d", progress=False)
-    if isinstance(n50.columns, pd.MultiIndex):
-        n50.columns = n50.columns.get_level_values(0)
     n50_ret20 = float((n50["Close"].iloc[-1] / n50["Close"].iloc[-21] - 1.0) * 100.0) if len(n50) >= 21 else 0.0
 
     if (c > s20) and (s20 > s50):
@@ -171,6 +228,11 @@ def run_daily_manager_v2():
     universe = get_live_overlapping_universe()
     active_symbols = set(universe["Symbol"].tolist())
     regime = get_3tier_regime_and_benchmark()
+    symbols_to_scan = (
+        holdings["Symbol"].dropna().astype(str).str.strip().tolist()
+        + universe["Symbol"].dropna().astype(str).str.strip().tolist()
+    )
+    history_cache = download_many(symbols_to_scan)
 
     dd = (PEAK_EQUITY - CURRENT_EQUITY) / PEAK_EQUITY if PEAK_EQUITY > 0 else 0.0
     dd_mult = 0.5 if dd >= 0.06 else 1.0
@@ -196,11 +258,9 @@ def run_daily_manager_v2():
             partial_done = bool(h["Partial_Booked"])
             entry_dt = pd.to_datetime(h["Entry_Date"])
 
-            df = yf.download(f"{sym}.NS", period="1y", interval="1d", progress=False)
+            df = history_cache.get(sym, pd.DataFrame()).copy()
             if df.empty:
                 continue
-            if isinstance(df.columns, pd.MultiIndex):
-                df.columns = df.columns.get_level_values(0)
             df = compute_indicators(df)
             curr = df.iloc[-1]
 
@@ -237,6 +297,9 @@ def run_daily_manager_v2():
                 action = f"SELL 100% ({shares} sh) - 15D Time Stop (Stagnant: {current_r:+.2f}R)"
             elif (not partial_done) and (close >= target_25r_px):
                 sell_qty = max(1, shares // 2)
+                remaining_shares = max(0, shares - sell_qty)
+                holdings.at[idx, "Shares"] = remaining_shares
+                holdings.at[idx, "Partial_Booked"] = True
                 action = f"BOOK 50% ({sell_qty} sh) - Hit +2.5R! Move Stop to BE ({entry_px*1.005:.2f})"
             else:
                 action = "HOLD - Trail GTT Stop"
@@ -273,11 +336,9 @@ def run_daily_manager_v2():
         if sym in held_symbols or sector in held_sectors:
             continue
 
-        df = yf.download(f"{sym}.NS", period="1y", interval="1d", progress=False)
+        df = history_cache.get(str(sym).strip(), pd.DataFrame()).copy()
         if df.empty or len(df) < 200:
             continue
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
         df = compute_indicators(df)
         curr, prev = df.iloc[-1], df.iloc[-2]
 
